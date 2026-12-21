@@ -33,6 +33,7 @@ Uso:
   python3 coletor.py relatorio AAAA-MM-DD AAAA-MM-DD  # Top 5 da semana em JSON
   python3 coletor.py estado              # contagens e estado das falhas
   python3 coletor.py retomar             # desfaz a pausa após falhas seguidas
+  python3 coletor.py versao              # mostra a versão do programa
 """
 import importlib.util
 import json
@@ -41,6 +42,8 @@ import sys
 from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
+
+__version__ = "1.1.0"
 
 FUSO = ZoneInfo("America/Sao_Paulo")
 BASE = Path(__file__).resolve().parent.parent  # pasta do objetivo
@@ -315,7 +318,7 @@ def coletar_faixas(forcar=False):
     if detectadas is None:
         print("consulta já registrada neste instante; nada feito")
     else:
-        registrar_log(f"coleta de faixas ok: {len(faixas)} faixas, "
+        registrar_log(f"coleta de faixas ok (v{__version__}): {len(faixas)} faixas, "
                       f"{detectadas} execuções detectadas; "
                       f"próxima em {intervalo} min")
         print(f"coleta ok: {len(faixas)} faixas, {detectadas} execuções detectadas; "
@@ -441,6 +444,9 @@ def main(argv):
         return estado()
     if comando == "retomar":
         return retomar()
+    if comando in ("versao", "--version", "-V"):
+        print(f"coletor de execuções do Apple Music {__version__}")
+        return 0
     print(__doc__)
     return 2
 

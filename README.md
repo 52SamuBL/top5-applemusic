@@ -4,6 +4,9 @@ Programa em **Python** (somente biblioteca padrão) que conta quantas vezes cada
 música, álbum e playlist foi tocado na conta do Apple Music de Samuel, para
 montar o Top 5 semanal. Aprovado por Samuel em 21/12/2026.
 
+**Versão atual: 1.1.0** (21/12/2026). Veja o histórico de versões ao final.
+Confira com `python3 coletor.py versao`.
+
 ## Por que ele existe
 
 A Apple não fornece data nem contagem de execuções. O registro de faixas
@@ -94,3 +97,26 @@ python3 coletor.py retomar               # desfaz a pausa após falhas
   15h05, montada a partir do banco (músicas, álbuns e playlists por execuções
   contadas; estilos pela frequência de gêneros das faixas executadas,
   ponderada pelas execuções).
+
+## Histórico de versões
+
+Versionamento semântico (maior.menor.correção).
+
+### 1.1.0 — 21/12/2026
+
+- Detecção por **reconstrução da sequência** completa das 50 faixas entre
+  coletas, no lugar da comparação simples de subida de posição: faixa antiga
+  que tocou e voltou à mesma posição numérica porque outras também tocaram
+  agora conta; faixa apenas empurrada para baixo continua não contando.
+- **Coleta adaptativa**: 5 minutos enquanto houver mudança detectada,
+  espaçando gradualmente até 15 minutos sem mudança (a rotina chama a cada
+  5 minutos e o programa decide pelo estado no banco).
+- Constante `__version__` no código e comando `versao`.
+
+### 1.0.0 — 21/12/2026
+
+- Primeira versão publicada: coleta a cada 15 minutos das 6h às 23h,
+  detecção por entrada ou subida de posição, banco SQLite com consultas,
+  itens, posições e execuções, importação do histórico diário de álbuns e
+  playlists desde 8/12/2026, proteções de falha (pausa após 3 seguidas) e
+  relatório semanal em JSON.

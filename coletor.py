@@ -7,12 +7,18 @@ Como funciona:
 - A Apple não fornece data nem contagem de execuções. O registro de faixas
   tocadas recentemente (GET /me/recent/played/tracks) devolve cada faixa uma
   única vez, da reprodução mais recente para a mais antiga.
-- Este programa consulta esse registro a cada 15 minutos (das 6h às 23h,
-  America/Sao_Paulo), guarda cada consulta num banco SQLite e compara com a
-  consulta anterior: faixa que entrou na lista ou subiu de posição foi tocada
-  no intervalo e conta uma execução, com o instante da consulta como marca.
-- Item que só desce de posição é resíduo antigo sendo empurrado por escutas
-  novas e não conta (regra antirresíduo de Samuel, 21/12/2026).
+- Este programa consulta esse registro de forma adaptativa (das 6h às 23h,
+  America/Sao_Paulo): a cada 5 minutos enquanto houver mudança detectada,
+  espaçando gradualmente até 15 minutos sem mudança. Cada consulta é guardada
+  num banco SQLite e comparada com a anterior pela ordem completa das faixas
+  (reconstrução da sequência): quem tocou no intervalo aparece acima de quem
+  não tocou, na ordem inversa das últimas reproduções; quem não tocou mantém
+  a ordem relativa anterior. O menor prefixo da lista nova que explica a
+  mudança conta uma execução por faixa, com o instante da consulta como marca.
+- Item que só foi empurrado para baixo por outras faixas que tocaram é
+  resíduo antigo e não conta (regra antirresíduo de Samuel, 21/12/2026).
+- Limite restante: repetição imediata da mesma faixa dentro da janela, sem
+  outra faixa no meio, continua invisível; a contagem é o mínimo detectável.
 - Álbuns e playlists vêm do registro /me/recent/played, coletado diariamente
   e importado do histórico de snapshots desde 8/12/2026, com a mesma detecção.
 
@@ -44,6 +50,9 @@ SNAPSHOTS = BASE / "hidden_files"
 CONECTOR = Path.home() / "workspace/custom-connectors/custom.applemusic/bin/apple_music.py"
 JANELA_INICIO, JANELA_FIM = 6, 23  # coleta das 6h às 23h (inclusive)
 MAX_FALHAS = 3
+INTERVALO_MIN_MIN = 5   # coleta adaptativa: espaçamento com mudança
+INTERVALO_MAX_MIN = 15  # espaçamento máximo sem mudança
+INTERVALO_PASSO_MIN = 5  # quanto espaça a cada coleta sem mudança
 
 ESQUEMA = """
 CREATE TABLE IF NOT EXISTS consultas (
@@ -143,6 +152,31 @@ def normalizar(item, tipo):
     }
 
 
+def detectar_por_sequencia(anteriores, atuais):
+    """Reconstrução da sequência entre duas coletas de faixas.
+
+    A lista da Apple é ordenada da reprodução mais recente para a mais antiga.
+    Quem tocou no intervalo aparece no topo, na ordem inversa das últimas
+    reproduções; quem não tocou mantém a ordem relativa da coleta anterior e
+    forma um sufixo da lista nova. Faixa nova na lista necessariamente tocou.
+
+    Devolve o conjunto de ids do menor prefixo da lista atual que explica a
+    mudança: o maior sufixo que já existia antes, na mesma ordem relativa.
+    Faixa apenas empurrada para baixo pelas que tocaram fica no sufixo e não
+    conta (regra antirresíduo). É o mínimo detectável: reprodução que não
+    altera a ordem (ex.: repetir a faixa do topo) continua invisível.
+    """
+    posicao_anterior = {item_id: i for i, item_id in enumerate(anteriores)}
+    for corte in range(len(atuais) + 1):
+        sufixo = atuais[corte:]
+        if any(item_id not in posicao_anterior for item_id in sufixo):
+            continue
+        ordens = [posicao_anterior[item_id] for item_id in sufixo]
+        if ordens == sorted(ordens):
+            return set(atuais[:corte])
+    return set(atuais)
+
+
 def gravar_consulta(con, instante_iso, fonte, itens):
     """Grava uma consulta e detecta execuções contra a consulta anterior da
     mesma fonte. A primeira consulta da fonte é só base, sem execuções.
@@ -170,6 +204,14 @@ def gravar_consulta(con, instante_iso, fonte, itens):
             )
         }
 
+    tocadas = None
+    if anterior and fonte == "faixas":
+        anteriores_ordenados = [
+            item_id for item_id, _ in sorted(
+                posicoes_anteriores.items(), key=lambda par: par[1])
+        ]
+        tocadas = detectar_por_sequencia(
+            anteriores_ordenados, [item["id"] for item in itens])
     detectadas = 0
     for indice, item in enumerate(itens):
         # Posição na lista original da Apple, quando conhecida (no histórico
@@ -192,8 +234,12 @@ def gravar_consulta(con, instante_iso, fonte, itens):
             (consulta_id, item["id"], posicao),
         )
         if anterior:
-            pos_ant = posicoes_anteriores.get(item["id"])
-            if pos_ant is None or posicao < pos_ant:
+            if tocadas is not None:
+                contou = item["id"] in tocadas
+            else:  # álbuns/playlists: detecção antiga, por subida de posição
+                pos_ant = posicoes_anteriores.get(item["id"])
+                contou = pos_ant is None or posicao < pos_ant
+            if contou:
                 con.execute(
                     "INSERT INTO execucoes (item_id, instante, consulta_id) "
                     "VALUES (?, ?, ?)",
@@ -226,11 +272,23 @@ def coletar_faixas(forcar=False):
     if ler_estado(con, "pausado") == "1":
         print("coleta pausada após falhas seguidas; aguardando retomada manual")
         return 0
+    if not forcar:
+        # Coleta adaptativa: a rotina chama a cada 5 minutos, mas o programa
+        # só coleta quando chega o instante gravado (5 min após mudança,
+        # espaçando até 15 min sem mudança).
+        proxima = ler_estado(con, "proxima_coleta")
+        if proxima and momento < datetime.fromisoformat(proxima):
+            print(f"coleta adaptativa: próxima coleta às {proxima[11:16]}; nada feito")
+            return 0
     try:
         faixas = buscar_faixas(50)
     except Exception as erro:  # recusa da Apple, rede, token vencido etc.
         falhas = int(ler_estado(con, "falhas_consecutivas", "0")) + 1
         gravar_estado(con, "falhas_consecutivas", falhas)
+        # Sem insistir em sequência: próxima tentativa só no espaçamento máximo.
+        gravar_estado(con, "proxima_coleta",
+                      (momento + timedelta(minutes=INTERVALO_MAX_MIN))
+                      .isoformat(timespec="seconds"))
         registrar_log(f"FALHA {falhas}/{MAX_FALHAS} na coleta de faixas: {erro}")
         if falhas >= MAX_FALHAS:
             gravar_estado(con, "pausado", "1")
@@ -245,13 +303,23 @@ def coletar_faixas(forcar=False):
     instante = momento.isoformat(timespec="seconds")
     detectadas = gravar_consulta(con, instante, "faixas", faixas)
     gravar_estado(con, "falhas_consecutivas", "0")
+    if detectadas:
+        intervalo = INTERVALO_MIN_MIN
+    else:
+        anterior_min = int(ler_estado(con, "intervalo_min", str(INTERVALO_MIN_MIN)))
+        intervalo = min(INTERVALO_MAX_MIN, anterior_min + INTERVALO_PASSO_MIN)
+    gravar_estado(con, "intervalo_min", intervalo)
+    gravar_estado(con, "proxima_coleta",
+                  (momento + timedelta(minutes=intervalo)).isoformat(timespec="seconds"))
     con.commit()
     if detectadas is None:
         print("consulta já registrada neste instante; nada feito")
     else:
         registrar_log(f"coleta de faixas ok: {len(faixas)} faixas, "
-                      f"{detectadas} execuções detectadas")
-        print(f"coleta ok: {len(faixas)} faixas, {detectadas} execuções detectadas")
+                      f"{detectadas} execuções detectadas; "
+                      f"próxima em {intervalo} min")
+        print(f"coleta ok: {len(faixas)} faixas, {detectadas} execuções detectadas; "
+              f"próxima coleta em {intervalo} min")
     return 0
 
 
@@ -341,6 +409,8 @@ def estado():
         print(f"  itens/{linha['tipo']}: {linha['n']}")
     print(f"falhas_consecutivas: {ler_estado(con, 'falhas_consecutivas', '0')}")
     print(f"pausado: {ler_estado(con, 'pausado', '0')}")
+    print(f"intervalo_min: {ler_estado(con, 'intervalo_min', '-')}")
+    print(f"proxima_coleta: {ler_estado(con, 'proxima_coleta', '-')}")
     return 0
 
 
@@ -348,6 +418,8 @@ def retomar():
     con = abrir_banco()
     gravar_estado(con, "pausado", "0")
     gravar_estado(con, "falhas_consecutivas", "0")
+    gravar_estado(con, "intervalo_min", INTERVALO_MIN_MIN)
+    con.execute("DELETE FROM estado WHERE chave = 'proxima_coleta'")
     con.commit()
     registrar_log("coleta retomada manualmente")
     print("coleta retomada")
